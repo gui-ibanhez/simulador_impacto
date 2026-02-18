@@ -251,6 +251,47 @@ def compute_ideal_staffing(
     return pd.DataFrame(rows)
 
 
+def compute_avg_ideal_per_hour(
+    ideal_staffing: pd.DataFrame,
+    operating_start: int = 10,
+    operating_end: int = 22,
+) -> dict[int, float]:
+    """
+    Calcula a média de atendentes ideais por hora, agregando Seg-Sáb.
+
+    Usado como entrada para o otimizador de distribuição de turnos.
+    Domingo é excluído porque tem horário próprio sem escalonamento.
+
+    Parameters
+    ----------
+    ideal_staffing : pd.DataFrame
+        Saída de compute_ideal_staffing(), com colunas: day, hour, ideal_c.
+    operating_start, operating_end : int
+        Janela de operação Seg-Sáb.
+
+    Returns
+    -------
+    dict[int, float]
+        Mapeamento hora -> média de ideal_c (Seg-Sáb).
+    """
+    from core.schedule import SUNDAY
+
+    # Filtrar apenas Seg-Sáb e horas com demanda
+    weekday_data = ideal_staffing[
+        (ideal_staffing["day"] != SUNDAY) & (ideal_staffing["arrival_rate"] > 0)
+    ]
+
+    if len(weekday_data) == 0:
+        return {h: 0.0 for h in range(operating_start, operating_end)}
+
+    avg_per_hour = weekday_data.groupby("hour")["ideal_c"].mean()
+
+    return {
+        h: avg_per_hour.get(h, 0.0)
+        for h in range(operating_start, operating_end)
+    }
+
+
 def compute_flat_staffing(
     total_weekly_hours: float,
     shift_hours: float,

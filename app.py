@@ -20,6 +20,8 @@ from core.erlang_c import (
 from core.schedule import (
     build_weekly_schedule,
     apply_sunday_redistribution,
+    optimize_start_distribution,
+    scale_distribution,
     schedule_to_dataframe,
     rotation_to_dataframe,
     DAY_NAMES,
@@ -34,6 +36,7 @@ from core.impact import (
     build_uniform_demand,
     run_scenario,
     compute_ideal_staffing,
+    compute_avg_ideal_per_hour,
     compute_flat_staffing,
     compare_scenarios,
     sunday_impact_report,
@@ -124,29 +127,9 @@ with st.sidebar:
         "Distribuir em N dias úteis", min_value=1, max_value=6, value=5
     )
 
-
 # ──────────────────────────────────────────────────────────────
-# Construir escalas e demanda
+# Carregar demanda (necessário antes da distribuição de turnos)
 # ──────────────────────────────────────────────────────────────
-
-# Escala referência: turno cheio todos os dias (sem redução de domingo)
-baseline_schedule = build_weekly_schedule(
-    headcount, shift_hours, shift_hours,
-    operating_start, operating_end,
-    sunday_operating_start, sunday_operating_end,
-)
-
-# Escala real: turno reduzido no domingo
-actual_schedule = build_weekly_schedule(
-    headcount, shift_hours, sunday_hours,
-    operating_start, operating_end,
-    sunday_operating_start, sunday_operating_end,
-)
-
-if redistribute:
-    actual_schedule = apply_sunday_redistribution(actual_schedule, spread_days)
-
-# Construir perfil de demanda
 if demand_mode == "Tabela padrão (exemplo real)":
     demand = load_default_demand()
 elif demand_mode == "Taxa uniforme":
@@ -165,13 +148,112 @@ else:
         st.stop()
 
 # ──────────────────────────────────────────────────────────────
+# Calcular dimensionamento ideal (necessário para o otimizador)
+# ──────────────────────────────────────────────────────────────
+ideal_staffing = compute_ideal_staffing(demand, AHT, target_sl, target_time)
+avg_ideal = compute_avg_ideal_per_hour(ideal_staffing, operating_start, operating_end)
+
+# ──────────────────────────────────────────────────────────────
+# Barra lateral — Distribuição de Turnos Escalonados
+# ──────────────────────────────────────────────────────────────
+with st.sidebar:
+    st.subheader("Distribuição de Turnos")
+    use_staggered = st.checkbox("Usar turnos escalonados", value=True)
+
+    start_distribution = None
+
+    if use_staggered:
+        # Calcular a média de funcionários por dia (Seg-Sáb) da rotação
+        temp_rotation = build_weekly_schedule(
+            headcount, shift_hours, sunday_hours,
+            operating_start, operating_end,
+            sunday_operating_start, sunday_operating_end,
+        )
+        agents_per_day = count_agents_per_day(temp_rotation["rotation"])
+        # Média Seg-Sáb
+        avg_agents_per_day = int(round(agents_per_day[:6].mean()))
+
+        # Otimizar distribuição
+        optimized = optimize_start_distribution(
+            avg_ideal, avg_agents_per_day,
+            int(shift_hours), operating_start, operating_end,
+        )
+
+        # Montar DataFrame para edição
+        # Incluir todas as horas possíveis de início
+        possible_starts = list(range(operating_start, operating_end - int(shift_hours) + 1))
+        dist_rows = []
+        for h in possible_starts:
+            dist_rows.append({
+                "Hora Início": h,
+                "Horário": f"{h:02d}:00",
+                "Qtd Funcionários": optimized.get(h, 0),
+            })
+
+        dist_df = pd.DataFrame(dist_rows)
+
+        st.caption(
+            f"Referência: ~{avg_agents_per_day} funcionários/dia (Seg-Sáb). "
+            f"Ajuste a quantidade por horário de início."
+        )
+
+        edited_dist = st.data_editor(
+            dist_df[["Horário", "Qtd Funcionários"]],
+            use_container_width=True,
+            hide_index=True,
+            disabled=["Horário"],
+            column_config={
+                "Qtd Funcionários": st.column_config.NumberColumn(
+                    min_value=0, max_value=headcount, step=1,
+                ),
+            },
+        )
+
+        # Reconstruir dicionário de distribuição a partir da edição
+        start_distribution = {}
+        for idx, row in edited_dist.iterrows():
+            count = int(row["Qtd Funcionários"])
+            if count > 0:
+                start_distribution[possible_starts[idx]] = count
+
+        dist_total = sum(start_distribution.values())
+        st.caption(f"Total na distribuição: **{dist_total}** funcionários")
+
+        if dist_total != avg_agents_per_day:
+            st.info(
+                f"A distribuição será escalada proporcionalmente para cada dia "
+                f"conforme a rotação 5x2 (que varia de {int(agents_per_day[:6].min())} "
+                f"a {int(agents_per_day[:6].max())} funcionários/dia)."
+            )
+
+# ──────────────────────────────────────────────────────────────
+# Construir escalas
+# ──────────────────────────────────────────────────────────────
+
+# Escala referência: turno cheio todos os dias (sem redução de domingo)
+baseline_schedule = build_weekly_schedule(
+    headcount, shift_hours, shift_hours,
+    operating_start, operating_end,
+    sunday_operating_start, sunday_operating_end,
+    start_distribution=start_distribution,
+)
+
+# Escala real: turno reduzido no domingo
+actual_schedule = build_weekly_schedule(
+    headcount, shift_hours, sunday_hours,
+    operating_start, operating_end,
+    sunday_operating_start, sunday_operating_end,
+    start_distribution=start_distribution,
+)
+
+if redistribute:
+    actual_schedule = apply_sunday_redistribution(actual_schedule, spread_days)
+
+# ──────────────────────────────────────────────────────────────
 # Executar cenários
 # ──────────────────────────────────────────────────────────────
 baseline_result = run_scenario(demand, baseline_schedule, AHT, target_sl, target_time)
 actual_result = run_scenario(demand, actual_schedule, AHT, target_sl, target_time)
-
-# Dimensionamento ideal (modelo curva de demanda)
-ideal_staffing = compute_ideal_staffing(demand, AHT, target_sl, target_time)
 
 # Dimensionamento plano (modelo 96/8)
 num_operating_hours = operating_end - operating_start
@@ -207,8 +289,20 @@ with tab1:
             f"**{actual_schedule['extra_minutes_per_day']:.0f} minutos** "
             f"aos seus turnos durante a semana "
             f"({actual_schedule['debt_hours_per_employee']}h ÷ {spread_days} dias = "
-            f"{actual_schedule['extra_minutes_per_day']:.0f} min/dia)."
+            f"{actual_schedule['extra_minutes_per_day']:.0f} min/dia).  \n"
+            f"**Regra:** preferência por estender no final do turno; "
+            f"se ultrapassar o fechamento da loja, chega mais cedo."
         )
+
+    # Mostrar distribuição de turnos se escalonada
+    if use_staggered and start_distribution:
+        st.subheader("Distribuição de Turnos (Referência)")
+        dist_display = pd.DataFrame([
+            {"Hora Início": f"{h:02d}:00", "Funcionários": c}
+            for h, c in sorted(start_distribution.items())
+            if c > 0
+        ])
+        st.dataframe(dist_display, use_container_width=True, hide_index=True)
 
     st.subheader("Matriz de Rotação (Escala Real)")
     rot_df = rotation_to_dataframe(actual_schedule)
@@ -357,7 +451,6 @@ with tab3:
     sun_actual_df = sun_report["sunday_actual"]
 
     if len(sun_base_df) > 0 and len(sun_actual_df) > 0:
-        # Filtrar apenas horas com demanda para gráficos mais limpos
         sun_base_active = sun_base_df[sun_base_df["arrival_rate"] > 0]
         sun_actual_active = sun_actual_df[sun_actual_df["arrival_rate"] > 0]
 
@@ -448,7 +541,6 @@ with tab3:
     # Heatmap semanal de NS
     st.subheader("Mapa de Calor — NS Semanal (Escala Real)")
 
-    # Filtrar apenas horas com demanda
     active_result = actual_result[actual_result["arrival_rate"] > 0]
     if len(active_result) > 0:
         sl_pivot = active_result.pivot(index="day_name", columns="hour", values="SL")
@@ -478,8 +570,8 @@ with tab4:
     st.header("Cenários de Sub-dimensionamento")
     st.markdown(
         "Explore o impacto de alterar o **quadro total de funcionários**. "
-        "A escala 5x2 é recalculada com o novo quadro, e os atendentes "
-        "simultâneos por faixa horária são determinados pela rotação real."
+        "A escala 5x2 é recalculada com o novo quadro, e a distribuição de turnos "
+        "é re-otimizada automaticamente (editável abaixo)."
     )
 
     # Slider para alterar o quadro total
@@ -490,6 +582,74 @@ with tab4:
         value=headcount,
     )
 
+    # Distribuição de turnos para o cenário
+    scenario_start_distribution = start_distribution  # fallback
+
+    if use_staggered:
+        # Rotação temporária para obter média de agentes/dia do cenário
+        temp_scenario_rot = build_weekly_schedule(
+            scenario_headcount, shift_hours, sunday_hours,
+            operating_start, operating_end,
+            sunday_operating_start, sunday_operating_end,
+        )
+        scen_agents_per_day = count_agents_per_day(temp_scenario_rot["rotation"])
+        scen_avg_agents = int(round(scen_agents_per_day[:6].mean()))
+
+        # Re-otimizar distribuição para o quadro do cenário
+        scen_optimized = optimize_start_distribution(
+            avg_ideal, scen_avg_agents,
+            int(shift_hours), operating_start, operating_end,
+        )
+
+        # Montar DataFrame para edição
+        scen_possible_starts = list(range(operating_start, operating_end - int(shift_hours) + 1))
+        scen_dist_rows = []
+        for h in scen_possible_starts:
+            scen_dist_rows.append({
+                "Hora Início": h,
+                "Horário": f"{h:02d}:00",
+                "Qtd Funcionários": scen_optimized.get(h, 0),
+            })
+
+        scen_dist_df = pd.DataFrame(scen_dist_rows)
+
+        st.subheader("Distribuição de Turnos do Cenário")
+        st.caption(
+            f"Referência: ~{scen_avg_agents} funcionários/dia (Seg-Sáb) "
+            f"para o cenário com {scenario_headcount} funcionários. "
+            f"Ajuste a quantidade por horário de início."
+        )
+
+        scen_edited_dist = st.data_editor(
+            scen_dist_df[["Horário", "Qtd Funcionários"]],
+            use_container_width=True,
+            hide_index=True,
+            disabled=["Horário"],
+            key="scen_dist_editor",
+            column_config={
+                "Qtd Funcionários": st.column_config.NumberColumn(
+                    min_value=0, max_value=scenario_headcount, step=1,
+                ),
+            },
+        )
+
+        # Reconstruir dicionário de distribuição a partir da edição
+        scenario_start_distribution = {}
+        for idx, row in scen_edited_dist.iterrows():
+            count = int(row["Qtd Funcionários"])
+            if count > 0:
+                scenario_start_distribution[scen_possible_starts[idx]] = count
+
+        scen_dist_total = sum(scenario_start_distribution.values())
+        st.caption(f"Total na distribuição: **{scen_dist_total}** funcionários")
+
+        if scen_dist_total != scen_avg_agents:
+            st.info(
+                f"A distribuição será escalada proporcionalmente para cada dia "
+                f"conforme a rotação 5x2 (que varia de {int(scen_agents_per_day[:6].min())} "
+                f"a {int(scen_agents_per_day[:6].max())} funcionários/dia)."
+            )
+
     # Construir escala real com o quadro do cenário
     scenario_schedule = build_weekly_schedule(
         headcount=scenario_headcount,
@@ -499,6 +659,7 @@ with tab4:
         operating_end=operating_end,
         sunday_operating_start=sunday_operating_start,
         sunday_operating_end=sunday_operating_end,
+        start_distribution=scenario_start_distribution,
     )
 
     if redistribute:
@@ -506,7 +667,7 @@ with tab4:
 
     scenario_result = run_scenario(demand, scenario_schedule, AHT, target_sl, target_time)
 
-    # KPIs resumo — filtrar apenas faixas cobertas (c > 0) para ocupação
+    # KPIs resumo
     active_slots = scenario_result[scenario_result["arrival_rate"] > 0]
     covered_slots = active_slots[active_slots["c"] > 0]
     avg_sl = active_slots["SL"].mean() if len(active_slots) > 0 else 0
@@ -516,7 +677,6 @@ with tab4:
     unstable_count = int((~active_slots["stable"]).sum()) if len(active_slots) > 0 else 0
     uncovered_count = int((active_slots["c"] == 0).sum())
 
-    # Atendentes simultâneos por dia neste cenário
     scenario_agents_day = count_agents_per_day(scenario_schedule["rotation"])
 
     k1, k2, k3, k4, k5 = st.columns(5)
@@ -589,7 +749,6 @@ with tab4:
     # Comparação: referência vs cenário
     st.subheader(f"Impacto: {headcount} funcionários (referência) vs {scenario_headcount} funcionários")
 
-    # A referência já foi calculada (actual_result com headcount da sidebar)
     ref_active = actual_result[actual_result["arrival_rate"] > 0]
     ref_avg_sl = ref_active["SL"].mean() if len(ref_active) > 0 else 0
 
